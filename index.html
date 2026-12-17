@@ -156,25 +156,26 @@ function frame(){
 }
 
 let landmarker,MODEL;
-async function boot(){
-  try{
-    MODEL=Uint8Array.from(atob((await import("./model.js")).default),c=>c.charCodeAt(0));
-    const fs=await FilesetResolver.forVisionTasks("./mp/wasm");
-    const opts=g=>({baseOptions:{modelAssetBuffer:MODEL.slice(),delegate:g},runningMode:"VIDEO",numHands:1,minHandDetectionConfidence:.6,minTrackingConfidence:.5});
-    try{landmarker=await HandLandmarker.createFromOptions(fs,opts("GPU"))}catch{landmarker=await HandLandmarker.createFromOptions(fs,opts("CPU"))}
-    status.textContent='พร้อมแล้ว';$('go').disabled=false;
-  }catch(e){$('err').textContent='โหลดโมเดลไม่สำเร็จ: '+e.message}
+async function loadModel(){
+  MODEL=Uint8Array.from(atob((await import("./model.js")).default),c=>c.charCodeAt(0));
+  const fs=await FilesetResolver.forVisionTasks("./mp/wasm");
+  landmarker=await HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetBuffer:MODEL,delegate:"CPU"},runningMode:"VIDEO",numHands:1,minHandDetectionConfidence:.6,minTrackingConfidence:.5});
 }
-$('go').disabled=true;boot();
-
 $('go').onclick=async()=>{
-  $('err').textContent='';
-  if(!navigator.mediaDevices?.getUserMedia){$('err').textContent='เบราว์เซอร์นี้ไม่รองรับกล้อง (ต้องเปิดผ่าน https หรือ localhost)';return}
+  const err=$('err'),go=$('go');err.textContent='';
+  if(!navigator.mediaDevices?.getUserMedia){err.textContent='เบราว์เซอร์นี้ไม่รองรับกล้อง — เปิดลิงก์ด้วย Safari โดยตรง (ไม่ใช่ในแอปอื่น)';return}
+  go.disabled=true;go.textContent='กำลังขอสิทธิ์กล้อง…';
   try{
-    const stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:false});
-    video.srcObject=stream;await video.play();
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
+    video.srcObject=stream;video.muted=true;video.setAttribute('playsinline','');
+    try{await video.play()}catch(e){}
+    go.textContent='กำลังโหลดโมเดลตรวจจับมือ…';
+    await loadModel();
     $('start').style.display='none';resize();running=true;frame();
-  }catch(e){$('err').textContent='เปิดกล้องไม่ได้: '+(e.name==='NotAllowedError'?'ไม่ได้อนุญาตให้ใช้กล้อง (หรือหน้านี้ถูกฝังในกรอบที่บล็อกกล้อง — ให้เปิดไฟล์นี้ตรงๆ ในเบราว์เซอร์)':e.message)}
+  }catch(e){
+    err.textContent='ผิดพลาด ('+e.name+'): '+e.message+(e.name==='NotAllowedError'?' — ไปที่ ตั้งค่า > Safari > กล้อง แล้วเลือก "ถาม" หรือ "อนุญาต" จากนั้นรีเฟรชหน้า':'');
+    go.disabled=false;go.textContent='ลองอีกครั้ง';
+  }
 };
 </script>
 </body>
