@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<title>Air Draw – เขียนกลางอากาศด้วยนิ้วชี้</title>
+<meta name="claude:search" content="Air drawing app that opens the camera, tracks your hand and lets you draw in mid-air with your index finger. Pick colors, undo, clear, save as PNG. Like a hand-tracking whiteboard.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#0b0d12;color:#e8ebf2;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+  #stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  .wrap{position:relative;width:min(100vw,calc(100vh*4/3));aspect-ratio:4/3;background:#000}
+  video,canvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1)}
+  video{object-fit:cover;opacity:.55}
+  canvas{object-fit:cover}
+  #hud{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;
+       background:rgba(20,24,34,.8);backdrop-filter:blur(8px);padding:8px 12px;border-radius:14px;border:1px solid #2a3144;z-index:5;max-width:96vw}
+  .sw{width:28px;height:28px;border-radius:50%;border:3px solid transparent;cursor:pointer;padding:0}
+  .sw.on{border-color:#fff;box-shadow:0 0 0 2px #0008}
+  button.b{background:#242b3d;color:#e8ebf2;border:1px solid #38425c;border-radius:9px;padding:7px 12px;font-size:14px;cursor:pointer}
+  button.b:hover{background:#2f3850}
+  input[type=range]{width:90px;accent-color:#7aa2ff}
+  #status{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:rgba(20,24,34,.85);padding:8px 16px;border-radius:12px;
+          border:1px solid #2a3144;font-size:14px;z-index:5;text-align:center;max-width:94vw}
+  #start{position:fixed;inset:0;z-index:10;background:#0b0d12;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center;padding:24px}
+  #start h1{margin:0;font-size:30px}
+  #start p{margin:0;color:#9aa4bd;max-width:460px;line-height:1.6}
+  #go{font-size:18px;padding:14px 30px;border-radius:12px;border:0;background:#4c7dff;color:#fff;cursor:pointer}
+  #go:disabled{opacity:.5}
+  .legend{display:grid;grid-template-columns:auto auto;gap:6px 14px;text-align:left;color:#c4cbe0;font-size:14px}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>✍️ Air Draw</h1>
+  <p>ยกนิ้วชี้ขึ้นเพื่อเขียนกลางอากาศ — ภาพจากกล้องประมวลผลในเครื่องคุณเท่านั้น ไม่ถูกอัปโหลดไปไหน</p>
+  <div class="legend">
+    <span>☝️ นิ้วชี้อย่างเดียว</span><span>เขียน</span>
+    <span>✌️ ชี้ + กลาง</span><span>เลื่อนเฉยๆ (ไม่เขียน)</span>
+    <span>✊ กำมือ</span><span>หยุด</span>
+    <span>🖐️ แบมือค้าง 1.5 วิ</span><span>ล้างกระดาน</span>
+  </div>
+  <button id="go">เปิดกล้อง</button>
+  <p id="err" style="color:#ff8a8a"></p>
+</div>
+
+<div id="stage"><div class="wrap">
+  <video id="v" playsinline muted></video>
+  <canvas id="ink"></canvas>
+  <canvas id="fx"></canvas>
+</div></div>
+
+<div id="hud">
+  <span id="sws"></span>
+  <label>หนา <input id="size" type="range" min="2" max="30" value="8"></label>
+  <button class="b" id="undo">↶ ย้อน</button>
+  <button class="b" id="clear">ล้าง</button>
+  <button class="b" id="save">บันทึก PNG</button>
+  <button class="b" id="vis">ซ่อนกล้อง</button>
+</div>
+<div id="status">กำลังโหลดโมเดล…</div>
+
+<script type="module">
+import {HandLandmarker, FilesetResolver} from "./mp/vision_bundle.mjs";
+
+const $=id=>document.getElementById(id);
+const video=$('v'), ink=$('ink'), fx=$('fx'), status=$('status');
+const ictx=ink.getContext('2d'), fctx=fx.getContext('2d');
+const COLORS=['#ffffff','#ff4d6d','#ffb703','#3ddc84','#4cc9f0','#a78bfa'];
+let color=COLORS[0], strokes=[], cur=null, hand=null, running=false;
+const bg=document.createElement('canvas'); // not used for storage; strokes are redrawn
+
+// palette
+COLORS.forEach((c,i)=>{const b=document.createElement('button');b.className='sw'+(i?'':' on');b.style.background=c;
+  b.onclick=()=>{color=c;document.querySelectorAll('.sw').forEach(x=>x.classList.remove('on'));b.classList.add('on')};$('sws').append(b)});
+$('undo').onclick=()=>{strokes.pop();redraw()};
+$('clear').onclick=clearAll;
+$('vis').onclick=()=>{const h=video.style.opacity==='0';video.style.opacity=h?'.55':'0';$('vis').textContent=h?'ซ่อนกล้อง':'แสดงกล้อง'};
+$('save').onclick=()=>{ // composite on dark bg, un-mirrored by flipping the mirrored canvas back
+  const o=document.createElement('canvas');o.width=ink.width;o.height=ink.height;const c=o.getContext('2d');
+  c.fillStyle='#0b0d12';c.fillRect(0,0,o.width,o.height);c.drawImage(ink,0,0);
+  const a=document.createElement('a');a.href=o.toDataURL('image/png');a.download='air-draw.png';a.click()};
+addEventListener('keydown',e=>{if(e.key==='z'&&(e.ctrlKey||e.metaKey))$('undo').click();if(e.key==='c')clearAll()});
+
+function clearAll(){strokes=[];cur=null;redraw()}
+function drawStroke(s){
+  if(s.pts.length<1)return;
+  ictx.strokeStyle=s.color;ictx.fillStyle=s.color;ictx.lineWidth=s.w;ictx.lineCap='round';ictx.lineJoin='round';
+  if(s.pts.length===1){ictx.beginPath();ictx.arc(s.pts[0].x,s.pts[0].y,s.w/2,0,7);ictx.fill();return}
+  ictx.beginPath();ictx.moveTo(s.pts[0].x,s.pts[0].y);
+  for(let i=1;i<s.pts.length-1;i++){const m={x:(s.pts[i].x+s.pts[i+1].x)/2,y:(s.pts[i].y+s.pts[i+1].y)/2};ictx.quadraticCurveTo(s.pts[i].x,s.pts[i].y,m.x,m.y)}
+  const l=s.pts[s.pts.length-1];ictx.lineTo(l.x,l.y);ictx.stroke();
+}
+function redraw(){ictx.clearRect(0,0,ink.width,ink.height);strokes.forEach(drawStroke);if(cur)drawStroke(cur)}
+
+function resize(){const r=ink.parentElement.getBoundingClientRect(),d=devicePixelRatio||1;
+  for(const c of[ink,fx]){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d)}redraw()}
+addEventListener('resize',resize);
+
+// ---- gesture logic
+const d2=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function classify(lm){
+  const w=lm[0];
+  const ext=(tip,pip)=>d2(lm[tip],w)>d2(lm[pip],w)*1.08;
+  const i=ext(8,6),m=ext(12,10),r=ext(16,14),p=ext(20,18);
+  if(i&&!m&&!r&&!p)return'draw';
+  if(i&&m&&!r&&!p)return'hover';
+  if(i&&m&&r&&p)return'open';
+  return'idle';
+}
+let sm=null, lostFrames=0, openSince=0, mode='idle', modeFrames=0, lastMode='idle';
+function smooth(p){const a=0.45;if(!sm)sm={...p};else{sm.x+=(p.x-sm.x)*a;sm.y+=(p.y-sm.y)*a}return sm}
+
+function frame(){
+  if(!running)return;
+  requestAnimationFrame(frame);
+  if(video.readyState<2)return;
+  const now=performance.now();
+  const res=landmarker.detectForVideo(video,now);
+  fctx.clearRect(0,0,fx.width,fx.height);
+  if(res.landmarks&&res.landmarks.length){
+    lostFrames=0;
+    const lm=res.landmarks[0];
+    // map normalized video coords to canvas, accounting for object-fit:cover
+    const vw=video.videoWidth,vh=video.videoHeight,cw=fx.width,ch=fx.height;
+    const s=Math.max(cw/vw,ch/vh),ox=(cw-vw*s)/2,oy=(ch-vh*s)/2;
+    const P=l=>({x:l.x*vw*s+ox,y:l.y*vh*s+oy});
+    const raw=classify(lm);
+    // debounce mode change (2 frames)
+    if(raw===lastMode)modeFrames++;else{modeFrames=1;lastMode=raw}
+    if(modeFrames>=2)mode=raw;
+    const tip=smooth(P(lm[8]));
+    const sizePx=+$('size').value*(devicePixelRatio||1);
+    if(mode==='draw'){
+      if(!cur){cur={color,w:sizePx,pts:[]};}
+      const last=cur.pts[cur.pts.length-1];
+      if(!last||Math.hypot(tip.x-last.x,tip.y-last.y)>2)cur.pts.push({x:tip.x,y:tip.y});
+      redraw();
+    }else if(cur){strokes.push(cur);cur=null;redraw()}
+    if(mode!=='draw')sm=mode==='idle'?null:sm;
+    // clear gesture
+    if(mode==='open'){if(!openSince)openSince=now;const t=(now-openSince)/1500;
+      fctx.strokeStyle='#ff4d6d';fctx.lineWidth=6;fctx.beginPath();fctx.arc(fx.width/2,fx.height/2,40,-Math.PI/2,-Math.PI/2+Math.PI*2*Math.min(t,1));fctx.stroke();
+      if(t>=1){clearAll();openSince=0;mode='idle';lastMode='idle'}}
+    else openSince=0;
+    // skeleton + cursor
+    fctx.strokeStyle='rgba(255,255,255,.35)';fctx.lineWidth=2;
+    for(const c of HandLandmarker.HAND_CONNECTIONS){const A=P(lm[c.start]),B=P(lm[c.end]);fctx.beginPath();fctx.moveTo(A.x,A.y);fctx.lineTo(B.x,B.y);fctx.stroke()}
+    fctx.beginPath();fctx.arc(tip.x,tip.y,mode==='draw'?sizePx/2+4:12,0,7);
+    fctx.strokeStyle=mode==='draw'?color:'#fff';fctx.lineWidth=3;fctx.stroke();
+    if(mode==='draw'){fctx.fillStyle=color;fctx.globalAlpha=.5;fctx.fill();fctx.globalAlpha=1}
+    status.textContent={draw:'✍️ กำลังเขียน',hover:'✌️ เลื่อนเฉยๆ',open:'🖐️ ค้างไว้เพื่อล้าง…',idle:'✊ หยุด — ชูนิ้วชี้เพื่อเขียน'}[mode];
+  }else{
+    if(++lostFrames>6){if(cur){strokes.push(cur);cur=null;redraw()}sm=null;openSince=0;status.textContent='🙋 ยกมือให้กล้องเห็น'}
+  }
+}
+
+let landmarker,MODEL;
+async function boot(){
+  try{
+    MODEL=Uint8Array.from(atob((await import("./model.js")).default),c=>c.charCodeAt(0));
+    const fs=await FilesetResolver.forVisionTasks("./mp/wasm");
+    const opts=g=>({baseOptions:{modelAssetBuffer:MODEL.slice(),delegate:g},runningMode:"VIDEO",numHands:1,minHandDetectionConfidence:.6,minTrackingConfidence:.5});
+    try{landmarker=await HandLandmarker.createFromOptions(fs,opts("GPU"))}catch{landmarker=await HandLandmarker.createFromOptions(fs,opts("CPU"))}
+    status.textContent='พร้อมแล้ว';$('go').disabled=false;
+  }catch(e){$('err').textContent='โหลดโมเดลไม่สำเร็จ: '+e.message}
+}
+$('go').disabled=true;boot();
+
+$('go').onclick=async()=>{
+  $('err').textContent='';
+  if(!navigator.mediaDevices?.getUserMedia){$('err').textContent='เบราว์เซอร์นี้ไม่รองรับกล้อง (ต้องเปิดผ่าน https หรือ localhost)';return}
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:false});
+    video.srcObject=stream;await video.play();
+    $('start').style.display='none';resize();running=true;frame();
+  }catch(e){$('err').textContent='เปิดกล้องไม่ได้: '+(e.name==='NotAllowedError'?'ไม่ได้อนุญาตให้ใช้กล้อง (หรือหน้านี้ถูกฝังในกรอบที่บล็อกกล้อง — ให้เปิดไฟล์นี้ตรงๆ ในเบราว์เซอร์)':e.message)}
+};
+</script>
+</body>
+</html>
